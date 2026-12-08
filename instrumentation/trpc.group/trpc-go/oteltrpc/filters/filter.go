@@ -76,11 +76,12 @@ func getDefaultTracer() trace.Tracer {
 // ServerFilter is an apmplus filter for server.
 func ServerFilter(ctx context.Context, req interface{}, next filter.ServerHandleFunc) (rsp interface{}, err error) {
 	var (
-		msg        = trpc.Message(ctx)
-		md         = msg.ServerMetaData()
-		attrs      = buildCommonAttributes(msg.ServerRPCName())
-		afterAttrs []attribute.KeyValue
-		start      = time.Now()
+		msg             = trpc.Message(ctx)
+		md              = msg.ServerMetaData()
+		attrs           = buildCommonAttributes(msg.ServerRPCName())
+		afterAttrs      []attribute.KeyValue
+		metricAttrCount int
+		start           = time.Now()
 	)
 
 	if md == nil {
@@ -101,24 +102,29 @@ func ServerFilter(ctx context.Context, req interface{}, next filter.ServerHandle
 	defer func() {
 		span.SetAttributes(afterAttrs...)
 		span.End()
-		serverDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(metricAttributes(afterAttrs)...))
+		serverDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(afterAttrs[:metricAttrCount]...))
 	}()
 
 	rsp, err = next(ctx, req)
-	afterAttrs = handleError(err, span)
-	afterAttrs = append(afterAttrs, netAttributes(addressString(msg.LocalAddr()), addressString(msg.RemoteAddr()))...)
+	afterAttrs, metricAttrCount = buildAfterAttributes(
+		err,
+		span,
+		addressString(msg.LocalAddr()),
+		addressString(msg.RemoteAddr()),
+	)
 	return rsp, err
 }
 
 // ClientFilter is an apmplus filter for client.
 func ClientFilter(ctx context.Context, req, rsp interface{}, next filter.ClientHandleFunc) error {
 	var (
-		msg        = trpc.Message(ctx)
-		md         = msg.ClientMetaData()
-		attrs      = buildCommonAttributes(msg.ClientRPCName())
-		afterAttrs = make([]attribute.KeyValue, 0, 4)
-		opts       = client.OptionsFromContext(ctx)
-		start      = time.Now()
+		msg             = trpc.Message(ctx)
+		md              = msg.ClientMetaData()
+		attrs           = buildCommonAttributes(msg.ClientRPCName())
+		afterAttrs      []attribute.KeyValue
+		metricAttrCount int
+		opts            = client.OptionsFromContext(ctx)
+		start           = time.Now()
 	)
 
 	if md == nil {
@@ -136,15 +142,19 @@ func ClientFilter(ctx context.Context, req, rsp interface{}, next filter.ClientH
 	defer func() {
 		span.SetAttributes(afterAttrs...)
 		span.End()
-		clientDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(metricAttributes(afterAttrs)...))
+		clientDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(afterAttrs[:metricAttrCount]...))
 	}()
 
 	otel.GetTextMapPropagator().Inject(ctx, newMetadataSupplier(md))
 	msg.WithClientMetaData(md)
 
 	err := next(ctx, req, rsp)
-	afterAttrs = append(afterAttrs, handleError(err, span)...)
-	afterAttrs = append(afterAttrs, netAttributes(parseTarget(opts.Target), addressString(msg.RemoteAddr()))...)
+	afterAttrs, metricAttrCount = buildAfterAttributes(
+		err,
+		span,
+		parseTarget(opts.Target),
+		addressString(msg.RemoteAddr()),
+	)
 	return err
 }
 
@@ -159,19 +169,30 @@ func splitServiceAndMethod(s string) (string, string) {
 	return strings.Trim(s[:idx], "/"), s[idx+1:]
 }
 
-func handleError(err error, span trace.Span) []attribute.KeyValue {
+func buildAfterAttributes(err error, span trace.Span, serverAddr, remoteAddr string) ([]attribute.KeyValue, int) {
+	attrCapacity := 4
+	if err != nil {
+		attrCapacity = 6
+	}
+	attrs := make([]attribute.KeyValue, 0, attrCapacity)
+	var errorMessage attribute.KeyValue
 	if err == nil {
 		span.SetStatus(codes.Ok, "")
-		return nil
+	} else {
+		span.RecordError(err)
+		code, msg := getErrCode(err)
+		span.SetStatus(codes.Error, msg)
+		attrs = append(attrs, semconv.ErrorTypeKey.Int(code))
+		errorMessage = ErrorMessageKey.String(msg)
 	}
 
-	span.RecordError(err)
-	code, msg := getErrCode(err)
-	span.SetStatus(codes.Error, msg)
-	return []attribute.KeyValue{
-		semconv.ErrorTypeKey.Int(code),
-		ErrorMessageKey.String(msg),
+	attrs = append(attrs, addressAttributes(semconv.ServerAddressKey, semconv.ServerPortKey, serverAddr)...)
+	metricAttrCount := len(attrs)
+	if errorMessage.Valid() {
+		attrs = append(attrs, errorMessage)
 	}
+	attrs = append(attrs, addressAttributes(semconv.NetworkPeerAddressKey, semconv.NetworkPeerPortKey, remoteAddr)...)
+	return attrs, metricAttrCount
 }
 
 func getErrCode(err error) (int, string) {
@@ -189,26 +210,6 @@ func buildCommonAttributes(rpcName string) []attribute.KeyValue {
 		semconv.RPCServiceKey.String(service),
 		semconv.RPCMethodKey.String(method),
 	}
-}
-
-func netAttributes(serverAddr, remoteAddr string) []attribute.KeyValue {
-	attrs := make([]attribute.KeyValue, 0, 4)
-	attrs = append(attrs, addressAttributes(semconv.ServerAddressKey, semconv.ServerPortKey, serverAddr)...)
-	attrs = append(attrs, addressAttributes(semconv.NetworkPeerAddressKey, semconv.NetworkPeerPortKey, remoteAddr)...)
-	return attrs
-}
-
-// Span-only attributes are excluded from metrics to keep the time series cardinality low.
-func metricAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
-	metricAttrs := attrs[:0]
-	for _, attr := range attrs {
-		switch attr.Key {
-		case semconv.NetworkPeerAddressKey, semconv.NetworkPeerPortKey, ErrorMessageKey:
-		default:
-			metricAttrs = append(metricAttrs, attr)
-		}
-	}
-	return metricAttrs
 }
 
 func parseTarget(target string) string {
