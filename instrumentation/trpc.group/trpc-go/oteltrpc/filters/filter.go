@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,13 +53,6 @@ const (
 
 	system = "trpc"
 )
-
-// High-cardinality attributes are recorded on spans only, never on metrics.
-var spanOnlyMetricAttributes = []attribute.Key{
-	semconv.NetworkPeerAddressKey,
-	semconv.NetworkPeerPortKey,
-	ErrorMessageKey,
-}
 
 var (
 	defaultTracerOnce sync.Once
@@ -208,9 +200,11 @@ func netAttributes(serverAddr, remoteAddr string) []attribute.KeyValue {
 
 // Span-only attributes are excluded from metrics to keep the time series cardinality low.
 func metricAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
-	metricAttrs := make([]attribute.KeyValue, 0, len(attrs))
+	metricAttrs := attrs[:0]
 	for _, attr := range attrs {
-		if !slices.Contains(spanOnlyMetricAttributes, attr.Key) {
+		switch attr.Key {
+		case semconv.NetworkPeerAddressKey, semconv.NetworkPeerPortKey, ErrorMessageKey:
+		default:
 			metricAttrs = append(metricAttrs, attr)
 		}
 	}
