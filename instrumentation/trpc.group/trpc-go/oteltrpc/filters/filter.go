@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,13 @@ const (
 
 	system = "trpc"
 )
+
+// High-cardinality attributes are recorded on spans only, never on metrics.
+var spanOnlyMetricAttributes = []attribute.Key{
+	semconv.NetworkPeerAddressKey,
+	semconv.NetworkPeerPortKey,
+	ErrorMessageKey,
+}
 
 var (
 	defaultTracerOnce sync.Once
@@ -101,7 +109,7 @@ func ServerFilter(ctx context.Context, req interface{}, next filter.ServerHandle
 	defer func() {
 		span.SetAttributes(afterAttrs...)
 		span.End()
-		serverDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(afterAttrs...))
+		serverDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(metricAttributes(afterAttrs)...))
 	}()
 
 	rsp, err = next(ctx, req)
@@ -136,7 +144,7 @@ func ClientFilter(ctx context.Context, req, rsp interface{}, next filter.ClientH
 	defer func() {
 		span.SetAttributes(afterAttrs...)
 		span.End()
-		clientDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(afterAttrs...))
+		clientDurationHistogram.Record(ctx, time.Since(start).Milliseconds(), metric.WithAttributes(attrs...), metric.WithAttributes(metricAttributes(afterAttrs)...))
 	}()
 
 	otel.GetTextMapPropagator().Inject(ctx, newMetadataSupplier(md))
@@ -196,6 +204,17 @@ func netAttributes(serverAddr, remoteAddr string) []attribute.KeyValue {
 	attrs = append(attrs, addressAttributes(semconv.ServerAddressKey, semconv.ServerPortKey, serverAddr)...)
 	attrs = append(attrs, addressAttributes(semconv.NetworkPeerAddressKey, semconv.NetworkPeerPortKey, remoteAddr)...)
 	return attrs
+}
+
+// Span-only attributes are excluded from metrics to keep the time series cardinality low.
+func metricAttributes(attrs []attribute.KeyValue) []attribute.KeyValue {
+	metricAttrs := make([]attribute.KeyValue, 0, len(attrs))
+	for _, attr := range attrs {
+		if !slices.Contains(spanOnlyMetricAttributes, attr.Key) {
+			metricAttrs = append(metricAttrs, attr)
+		}
+	}
+	return metricAttrs
 }
 
 func parseTarget(target string) string {

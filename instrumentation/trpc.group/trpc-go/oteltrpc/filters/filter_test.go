@@ -17,6 +17,8 @@ package filters
 import (
 	"context"
 	"net"
+	"slices"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.30.0"
 	semconv7 "go.opentelemetry.io/otel/semconv/v1.7.0"
 	apitrace "go.opentelemetry.io/otel/trace"
 	"trpc.group/trpc-go/trpc-go/codec"
@@ -79,6 +82,12 @@ func (m *mockExporter) ExportSpans(ctx context.Context, spans []trace.ReadOnlySp
 
 func (m *mockExporter) Shutdown(ctx context.Context) error {
 	return nil
+}
+
+func (m *mockExporter) PeekMetrics() []metricdata.ScopeMetrics {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]metricdata.ScopeMetrics(nil), m.metrics...)
 }
 
 func (m *mockExporter) GetMetrics() []metricdata.ScopeMetrics {
@@ -162,11 +171,13 @@ func TestServerFilter(t *testing.T) {
 			So(len(spans[0].Attributes()) > 0, ShouldBeTrue)
 		})
 
-		metrics := exporter.GetMetrics()
-		So(len(metrics) > 0, ShouldBeTrue)
-		So(len(metrics[0].Metrics) > 0, ShouldBeTrue)
-		So(metrics[0].Metrics[0].Name, ShouldEqual, "rpc.server.duration")
-		So(metrics[0].Metrics[0].Unit, ShouldEqual, "ms")
+		time.Sleep(2 * time.Second)
+		m := findMetric(exporter.PeekMetrics(), "rpc.server.duration")
+		So(m, ShouldNotBeNil)
+		So(m.Unit, ShouldEqual, "ms")
+		So(metricAttributeKeys(m), ShouldNotContain, "network.peer.port")
+		So(errorDataPointsHaveErrorType(m), ShouldBeTrue)
+		So(unexpectedMetricAttributeKeys(m), ShouldBeEmpty)
 	})
 }
 
@@ -220,10 +231,66 @@ func TestClientFilter(t *testing.T) {
 			So(len(spans[0].Attributes()) > 0, ShouldBeTrue)
 		})
 
-		metrics := exporter.GetMetrics()
-		So(len(metrics) > 0, ShouldBeTrue)
-		So(len(metrics[0].Metrics) > 0, ShouldBeTrue)
-		So(metrics[0].Metrics[0].Name, ShouldEqual, "rpc.client.duration")
-		So(metrics[0].Metrics[0].Unit, ShouldEqual, "ms")
+		time.Sleep(2 * time.Second)
+		m := findMetric(exporter.PeekMetrics(), "rpc.client.duration")
+		So(m, ShouldNotBeNil)
+		So(m.Unit, ShouldEqual, "ms")
+		So(metricAttributeKeys(m), ShouldNotContain, "network.peer.port")
+		So(errorDataPointsHaveErrorType(m), ShouldBeTrue)
+		So(unexpectedMetricAttributeKeys(m), ShouldBeEmpty)
 	})
+}
+
+// High-cardinality attributes (network.peer.*, error.message) are deliberately absent from metrics.
+var metricAttributeAllowlist = []string{
+	"error.type", "rpc.method", "rpc.service", "rpc.system", "server.address", "server.port",
+}
+
+func findMetric(scopes []metricdata.ScopeMetrics, name string) *metricdata.Metrics {
+	for _, scope := range scopes {
+		for i := range scope.Metrics {
+			if scope.Metrics[i].Name == name {
+				return &scope.Metrics[i]
+			}
+		}
+	}
+	return nil
+}
+
+func metricAttributeKeys(m *metricdata.Metrics) []string {
+	var keys []string
+	histogram, ok := m.Data.(metricdata.Histogram[int64])
+	if !ok {
+		return keys
+	}
+	for _, dp := range histogram.DataPoints {
+		for _, kv := range dp.Attributes.ToSlice() {
+			keys = append(keys, string(kv.Key))
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func unexpectedMetricAttributeKeys(m *metricdata.Metrics) []string {
+	var unexpected []string
+	for _, key := range metricAttributeKeys(m) {
+		if !slices.Contains(metricAttributeAllowlist, key) {
+			unexpected = append(unexpected, key)
+		}
+	}
+	return unexpected
+}
+
+func errorDataPointsHaveErrorType(m *metricdata.Metrics) bool {
+	histogram, ok := m.Data.(metricdata.Histogram[int64])
+	if !ok {
+		return true
+	}
+	for _, dp := range histogram.DataPoints {
+		if dp.Attributes.HasValue(semconv.ErrorTypeKey) {
+			return true
+		}
+	}
+	return false
 }
